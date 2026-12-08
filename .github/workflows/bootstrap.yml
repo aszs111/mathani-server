@@ -1,0 +1,65 @@
+name: تهيئة الدخول بالمفتاح (مرة واحدة)
+# تشغيل يدوي مرة واحدة بعد شراء السيرفر:
+# يدخل بكلمة مرور root (السر SERVER_PASSWORD) فيضع المفتاح العام keys/github-actions.pub،
+# ثم يتحقق أن الدخول بالمفتاح (السر SERVER_SSH_KEY) يعمل، وعندها فقط يمنع الدخول بكلمة المرور.
+# بعد نجاحه يُحذف السر SERVER_PASSWORD.
+on:
+  workflow_dispatch:
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: التحقق من الأسرار
+        env:
+          KEY: ${{ secrets.SERVER_SSH_KEY }}
+          IP: ${{ secrets.SERVER_IP }}
+          PW: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          test -n "$IP" || { echo "::error::السر SERVER_IP غير موجود"; exit 1; }
+          test -n "$KEY" || { echo "::error::السر SERVER_SSH_KEY غير موجود"; exit 1; }
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 20 "$IP" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "HAS_PW=$([ -n "$PW" ] && echo 1 || echo 0)" >> "$GITHUB_ENV"
+      - name: هل المفتاح موضوع من قبل؟
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          if ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" true 2>/dev/null; then
+            echo "KEY_OK=1" >> "$GITHUB_ENV"; echo "المفتاح يعمل من قبل."
+          else
+            echo "KEY_OK=0" >> "$GITHUB_ENV"; echo "المفتاح غير موضوع بعد."
+          fi
+      - name: وضع المفتاح بكلمة المرور
+        if: env.KEY_OK == '0'
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          test "$HAS_PW" = 1 || { echo "::error::المفتاح غير موضوع، والسر SERVER_PASSWORD غير موجود"; exit 1; }
+          sudo apt-get install -y -qq sshpass >/dev/null
+          PUB="$(cat keys/github-actions.pub)"
+          sshpass -e ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=20 root@"$IP" \
+            "mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && grep -qxF '$PUB' /root/.ssh/authorized_keys || echo '$PUB' >> /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys"
+      - name: التحقق من الدخول بالمفتاح ثم منع كلمة المرور
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" '
+            set -e
+            echo "الدخول بالمفتاح نجح."
+            cat > /etc/ssh/sshd_config.d/00-mathani.conf <<EOF
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin prohibit-password
+          PubkeyAuthentication yes
+          EOF
+            sshd -t && (systemctl reload ssh 2>/dev/null || systemctl reload sshd)
+            echo "مُنع الدخول بكلمة المرور، وبقي الدخول بالمفتاح."
+            . /etc/os-release; echo "$PRETTY_NAME"; nproc; free -h | head -2; df -h / | tail -1
+          '
+      - name: تحقق أخير
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" 'echo تم، والدخول بالمفتاح يعمل بعد المنع.'
