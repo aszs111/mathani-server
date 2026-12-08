@@ -1,0 +1,29 @@
+name: فحص الاتصال بالسيرفر
+# تشغيل يدوي: يتصل بسيرفر نسخ «مثاني» بمفتاح SSH المحفوظ في الأسرار، ويعرض حالته. لا يغيّر شيئًا.
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: تجهيز المفتاح
+        env:
+          KEY: ${{ secrets.SERVER_SSH_KEY }}
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          test -n "$KEY" || { echo "::error::السر SERVER_SSH_KEY غير موجود"; exit 1; }
+          test -n "$IP" || { echo "::error::السر SERVER_IP غير موجود"; exit 1; }
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 15 "$IP" >> ~/.ssh/known_hosts 2>/dev/null
+      - name: حالة السيرفر
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" '
+            echo "== النظام"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r
+            echo "== المعالج والذاكرة"; nproc; free -h | head -2
+            echo "== القرص"; df -h / | tail -1
+            echo "== مدة التشغيل"; uptime
+            echo "== Docker"; (docker --version 2>/dev/null || echo "غير مثبت")
+          '
