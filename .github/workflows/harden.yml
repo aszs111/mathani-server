@@ -1,0 +1,80 @@
+name: تأمين السيرفر وتجهيزه
+# تشغيل يدوي، ويمكن إعادته دون ضرر:
+# تحديث النظام، والتحديثات الأمنية التلقائية، وجدار الحماية (22 و80 و443 فقط)،
+# وfail2ban لصد محاولات الدخول المتكررة، وذاكرة مبادلة، وتثبيت Docker للخدمات.
+on:
+  workflow_dispatch:
+
+jobs:
+  harden:
+    runs-on: ubuntu-latest
+    steps:
+      - name: تجهيز المفتاح
+        env:
+          KEY: ${{ secrets.SERVER_SSH_KEY }}
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 20 "$IP" >> ~/.ssh/known_hosts 2>/dev/null
+      - name: التأمين والتجهيز
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 root@"$IP" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          echo "== تحديث النظام"
+          apt-get update -qq
+          apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade >/dev/null
+          apt-get install -y -qq ufw fail2ban unattended-upgrades ca-certificates curl >/dev/null
+
+          echo "== التحديثات الأمنية التلقائية"
+          printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+          systemctl enable --now unattended-upgrades >/dev/null
+
+          echo "== جدار الحماية: 22 و80 و443 فقط"
+          ufw default deny incoming >/dev/null
+          ufw default allow outgoing >/dev/null
+          ufw allow 22/tcp >/dev/null
+          ufw allow 80/tcp >/dev/null
+          ufw allow 443/tcp >/dev/null
+          ufw allow 443/udp >/dev/null
+          ufw --force enable >/dev/null
+          ufw status | head -12
+
+          echo "== fail2ban لحماية الدخول"
+          printf '[sshd]\nenabled = true\nmaxretry = 5\nfindtime = 10m\nbantime = 1h\n' > /etc/fail2ban/jail.d/mathani.conf
+          systemctl enable --now fail2ban >/dev/null && systemctl restart fail2ban
+          sleep 2; fail2ban-client status sshd | head -4 || true
+
+          echo "== ذاكرة مبادلة 2 جيجا"
+          if ! swapon --show | grep -q /swapfile; then
+            fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+            grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          fi
+          swapon --show
+
+          echo "== المنطقة الزمنية"
+          timedatectl set-timezone Asia/Riyadh && date
+
+          echo "== Docker"
+          if ! command -v docker >/dev/null; then
+            curl -fsSL https://get.docker.com | sh >/dev/null 2>&1
+          fi
+          systemctl enable --now docker >/dev/null
+          docker --version; docker compose version
+          mkdir -p /srv/mathani
+
+          echo "== هل يحتاج إعادة تشغيل؟"
+          [ -f /var/run/reboot-required ] && echo "نعم" || echo "لا"
+          REMOTE
+      - name: إعادة التشغيل إن احتاج
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          if ssh -o BatchMode=yes root@"$IP" '[ -f /var/run/reboot-required ]'; then
+            ssh -o BatchMode=yes root@"$IP" 'systemctl reboot' || true
+            echo "أُعيد التشغيل، ننتظر عودته…"; sleep 60
+            for i in $(seq 1 20); do ssh -o BatchMode=yes -o ConnectTimeout=10 root@"$IP" true 2>/dev/null && break; sleep 10; done
+          fi
+          ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" 'echo "السيرفر يعمل"; uptime; ufw status | head -1; systemctl is-active fail2ban docker'
