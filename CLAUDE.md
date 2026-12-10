@@ -22,11 +22,12 @@
 - **`server/majalis/app.mjs`: خدمة «مجالس الإقراء»**، Node 24 بلا مكتبات (node:http وnode:sqlite). البيانات في `/srv/mathani/data/majalis` على السيرفر: `majalis.db` (SQLite)، و`media/` (التسجيلات وصور الإجازات)، و`backups/` (نسخة يومية من القاعدة، يبقى منها ١٤).
   - **لكل نسخة بياناتها:** `/api/rd/…` للعربية (`quran-web-rd`)، و`/api/idn/…` لإندونيسيا (`quran-web-rd-idn`). الحساب والجلسة لا يعبران من نسخة إلى أخرى.
   - **الأرقام السرية** بصمة scrypt بملح، والدخول يعطي رمز جلسة (٣٠ يومًا، ولصاحب المشروع ١٢ ساعة). عشر محاولات خاطئة في ربع ساعة تمنع العنوان مؤقتًا.
-  - **صاحب المشروع:** رقمه السري من السر `OWNER_PIN` في هذا المستودع (يُطبَّق على النسختين عند كل نشر). لا يُضبط من الواجهة.
+  - **صاحب المشروع:** رقمه السري من السر `OWNER_PIN` في هذا المستودع (يُطبَّق على النسختين عند كل نشر). لا يُضبط من الواجهة. **إشرافه نظري** (قرار صاحب التطبيق، ١٠ ديسمبر ٢٠٢٦): يرى كل شيء (`owner` و`owner/subs` و`owner/sub` وكل الوسائط)، ولا يغيّر شيئًا إلا تعيين المشرف العام وإيقافه (`owner/supervisor` و`owner/toggle`).
+  - **المشرف العام** (`lv = supervisor`، رقمه من ١١، و`sec = all` للقسمين، أو `m`/`f` لاحقًا): الصلاحيات كاملة في قسمه: `sup` (الإحصاءات وطلبات الاعتماد مع وسائطها واللجنة والمقرئون)، و`sup/committee` و`sup/toggle` (اللجنة والمقرئون) و`sup/decide`. واللجنة تعتمد المقرئين أيضًا (`committee/decide`).
   - **الوسائط** لا تُعطى إلا لمن يحق له: تسجيل التسميع والتصحيح لطالبه ومقرئه، وصورة الإجازة وتلاوة المتقدم للجنة قسمه، وكلها لصاحب المشروع.
   - **المقرئون التجريبيون** (الرقم السري ١٢٣٤) يُزرعون في كل نسخة أول مرة فقط، ويستطيع صاحب المشروع إيقافهم.
   - **CORS:** `https://aszs111.github.io` وحده.
-  - المسارات: `teachers` و`teacher` و`register` و`apply` و`login` و`logout` و`me`، و`owner` و`owner/committee` و`owner/toggle`، و`committee` و`committee/decide`، و`tdash` و`tjoin` و`tsub` و`treview`، و`sdash` و`sjoin` و`ssub` و`srate`، و`media/<id>?t=<رمز>`.
+  - المسارات: `teachers` و`teacher` و`register` و`apply` و`login` و`logout` و`me`، و`owner` و`owner/subs` و`owner/sub` و`owner/supervisor` و`owner/toggle`، و`sup` و`sup/committee` و`sup/toggle` و`sup/decide`، و`committee` و`committee/decide`، و`tdash` و`tjoin` و`tsub` و`treview`، و`sdash` و`sjoin` و`ssub` و`srate`، و`media/<id>?t=<رمز>`.
 - **الواجهة:** `static/majalis.js` ملف واحد مشترك في `quran-web-rd` و`quran-web-rd-idn` (أي تعديل يُنسخ إلى الاثنين). يعرف نسخته من `SP`. للتجربة المحلية: `localStorage['<SP>majApi'] = '"http://localhost:8099/api/"'` مع تشغيل الخدمة محليًّا (`DATA_DIR=/tmp/x PORT=8099 OWNER_PIN=… ALLOW_ORIGINS=http://localhost:8765 node app.mjs`).
 
 ## الحالة (١٠ ديسمبر ٢٠٢٦)

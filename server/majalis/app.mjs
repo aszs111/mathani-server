@@ -45,8 +45,11 @@ const str = (v, n = 400) => String(v ?? '').trim().slice(0, n);
 const all = (sql, ...a) => db.prepare(sql).all(...a);
 const one = (sql, ...a) => db.prepare(sql).get(...a);
 const run = (sql, ...a) => db.prepare(sql).run(...a);
-const BASE = { teacher: { m: 1000, f: 2000 }, student: { m: 3000, f: 4000 }, committee: { m: 100, f: 200 } };
-const nextNo = (ed, lv, sec) => Math.max(BASE[lv][sec], one('SELECT MAX(no) n FROM accounts WHERE ed=? AND lv=? AND sec=?', ed, lv, sec)?.n || 0) + 1;
+const BASE = { teacher: { m: 1000, f: 2000 }, student: { m: 3000, f: 4000 }, committee: { m: 100, f: 200 }, supervisor: { all: 10 } };
+// أرقام المشرفين متسلسلة من ١١ أيًّا كان قسمهم؛ وغيرهم لكل قسم بدايته
+const nextNo = (ed, lv, sec) => lv === 'supervisor'
+  ? Math.max(BASE.supervisor.all, one("SELECT MAX(no) n FROM accounts WHERE ed=? AND lv='supervisor'", ed)?.n || 0) + 1
+  : Math.max(BASE[lv][sec], one('SELECT MAX(no) n FROM accounts WHERE ed=? AND lv=? AND sec=?', ed, lv, sec)?.n || 0) + 1;
 const acc = id => { const a = one('SELECT * FROM accounts WHERE id=?', id); if (a) a.data = JSON.parse(a.data || '{}'); return a; };
 class E extends Error { constructor(code, st = 400) { super(code); this.code = code; this.st = st; } }
 
@@ -129,6 +132,26 @@ const subOut = (x, withNames) => ({ ...x, errs: JSON.parse(x.errs || '[]'),
   ...(withNames ? { sname: one('SELECT name FROM accounts WHERE id=?', x.sid)?.name, tname: one('SELECT name FROM accounts WHERE id=?', x.tid)?.name } : {}) });
 const me = s => s.lv === 'owner' ? { lv: 'owner', name: 'صاحب المشروع' } : { lv: s.lv, id: s.acc.id, no: s.acc.no, sec: s.acc.sec, name: s.acc.name };
 
+const secsOf = a => a.sec === 'all' ? ['m', 'f'] : [a.sec];
+function toggle(a) {
+  if (!['ok', 'off'].includes(a.status)) throw new E('not_found', 404);
+  run('UPDATE accounts SET status=? WHERE id=?', a.status === 'off' ? 'ok' : 'off', a.id);
+  if (a.status === 'ok') run('DELETE FROM sessions WHERE id=?', a.id);
+}
+function overview(ed, secs) {
+  const cnt = (sql, ...a) => one(sql, ...a).n, stat = {};
+  for (const sec of secs) stat[sec] = {
+    ok: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='teacher' AND sec=? AND status='ok'", ed, sec),
+    pending: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='teacher' AND sec=? AND status='pending'", ed, sec),
+    students: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='student' AND sec=? AND status='ok'", ed, sec),
+    subs: cnt("SELECT COUNT(*) n FROM subs x JOIN accounts t ON t.id=x.tid WHERE x.ed=? AND t.sec=?", ed, sec),
+    committee: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='committee' AND sec=?", ed, sec) };
+  const inSec = `sec IN (${secs.map(() => '?').join(',')})`;
+  return { stat,
+    committee: all(`SELECT id,no,sec,name,status FROM accounts WHERE ed=? AND lv='committee' AND ${inSec} ORDER BY sec,no`, ed, ...secs),
+    teachers: all(`SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status IN ('ok','off') AND ${inSec} ORDER BY sec,no`, ed, ...secs).map(t => (t.data = JSON.parse(t.data), tPublic(t))) };
+}
+
 // ---------- المسارات ----------
 const routes = {
   // عام
@@ -167,7 +190,7 @@ const routes = {
       if (!checkPin(b.pin, o.pinH)) { fail(ip); throw new E('bad_pin'); }
       return { token: newSession(ed, 'owner', 'owner'), me: { lv: 'owner', name: 'صاحب المشروع' } };
     }
-    if (!['committee', 'teacher', 'student'].includes(b.lv)) throw new E('bad_input');
+    if (!['supervisor', 'committee', 'teacher', 'student'].includes(b.lv)) throw new E('bad_input');
     const a = one('SELECT * FROM accounts WHERE ed=? AND lv=? AND no=?', ed, b.lv, +latin(b.no));
     if (!a || !checkPin(b.pin, a.pinH)) { fail(ip); throw new E('bad_pin'); }
     if (a.status === 'pending') throw new E('pending');
@@ -177,32 +200,61 @@ const routes = {
   'POST logout': (ed, b, req, url) => { try { const s = auth(req, ed, url); run('DELETE FROM sessions WHERE token=?', (req.headers.authorization || '').slice(7)); } catch {} return {}; },
   'GET me': (ed, b, req, url) => me(auth(req, ed, url)),
 
-  // صاحب المشروع
+  // صاحب المشروع: إشراف نظري، يرى كل شيء، ولا صلاحية له إلا تعيين المشرف العام وإيقافه (قرار صاحب التطبيق)
   'GET owner': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']);
-    const cnt = (sql, ...a) => one(sql, ...a).n, stat = {};
-    for (const sec of ['m', 'f']) stat[sec] = {
-      ok: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='teacher' AND sec=? AND status='ok'", ed, sec),
-      pending: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='teacher' AND sec=? AND status='pending'", ed, sec),
-      students: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='student' AND sec=? AND status='ok'", ed, sec),
-      subs: cnt("SELECT COUNT(*) n FROM subs x JOIN accounts t ON t.id=x.tid WHERE x.ed=? AND t.sec=?", ed, sec),
-      committee: cnt("SELECT COUNT(*) n FROM accounts WHERE ed=? AND lv='committee' AND sec=?", ed, sec) };
-    return { stat, committee: all("SELECT id,no,sec,name,status FROM accounts WHERE ed=? AND lv='committee' ORDER BY sec,no", ed),
-      teachers: all("SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status!='no' ORDER BY sec,no", ed).map(t => (t.data = JSON.parse(t.data), tPublic(t))) };
+    return { ...overview(ed, ['m', 'f']),
+      supervisors: all("SELECT id,no,sec,name,status,created FROM accounts WHERE ed=? AND lv='supervisor' ORDER BY no", ed),
+      students: all("SELECT a.id,a.no,a.sec,a.name,a.status,a.created, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id) nsubs, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id AND x.status='done') ndone, (SELECT t.name FROM joins j JOIN accounts t ON t.id=j.tid WHERE j.sid=a.id AND j.status='ok' LIMIT 1) tname FROM accounts a WHERE a.ed=? AND a.lv='student' AND a.status!='no' ORDER BY a.sec, a.no", ed) };
   },
-  'POST owner/committee': (ed, b, req, url) => {
+  'GET owner/subs': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']);
-    const sec = b.sec === 'f' ? 'f' : 'm', name = str(b.name, 80); if (!name || !pinOk(b.pin)) throw new E('bad_input');
-    const no = nextNo(ed, 'committee', sec);
-    run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('c'), ed, 'committee', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
+    const st = acc(url.searchParams.get('sid')); if (!st || st.ed !== ed || st.lv !== 'student') throw new E('not_found', 404);
+    return { student: { id: st.id, no: st.no, sec: st.sec, name: st.name }, subs: all('SELECT * FROM subs WHERE sid=? ORDER BY date DESC, rowid DESC', st.id).map(x => subOut(x, true)) };
+  },
+  'GET owner/sub': (ed, b, req, url) => {
+    auth(req, ed, url, ['owner']); const x = one('SELECT * FROM subs WHERE id=? AND ed=?', url.searchParams.get('id'), ed);
+    if (!x) throw new E('not_found', 404); return subOut(x, true);
+  },
+  'POST owner/supervisor': (ed, b, req, url) => {
+    auth(req, ed, url, ['owner']);
+    const sec = ['m', 'f'].includes(b.sec) ? b.sec : 'all', name = str(b.name, 80); if (!name || !pinOk(b.pin)) throw new E('bad_input');
+    const no = nextNo(ed, 'supervisor', 'all');
+    run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('v'), ed, 'supervisor', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
     return { no };
   },
   'POST owner/toggle': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']); const a = acc(b.id);
-    if (!a || a.ed !== ed || !['committee', 'teacher'].includes(a.lv) || !['ok', 'off'].includes(a.status)) throw new E('not_found', 404);
-    run('UPDATE accounts SET status=? WHERE id=?', a.status === 'off' ? 'ok' : 'off', a.id);
-    if (a.status === 'ok') run('DELETE FROM sessions WHERE id=?', a.id);
-    return {};
+    if (!a || a.ed !== ed || a.lv !== 'supervisor') throw new E('not_found', 404);
+    toggle(a); return {};
+  },
+
+  // المشرف العام: الصلاحيات كاملة في قسمه (all = القسمان)
+  'GET sup': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']), secs = secsOf(s.acc);
+    const inSec = `sec IN (${secs.map(() => '?').join(',')})`;
+    return { ...overview(ed, secs),
+      apps: all(`SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status='pending' AND ${inSec} ORDER BY created DESC, no DESC`, ed, ...secs)
+        .map(t => { const d = JSON.parse(t.data); return { ...tPublic({ ...t, data: d }), img: d.img || null, voice: d.voice || null, date: t.created }; }) };
+  },
+  'POST sup/committee': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']);
+    const sec = b.sec === 'f' ? 'f' : 'm', name = str(b.name, 80); if (!name || !pinOk(b.pin)) throw new E('bad_input');
+    if (!secsOf(s.acc).includes(sec)) throw new E('forbidden', 403);
+    const no = nextNo(ed, 'committee', sec);
+    run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('c'), ed, 'committee', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
+    return { no };
+  },
+  'POST sup/toggle': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']), a = acc(b.id);
+    if (!a || a.ed !== ed || !['committee', 'teacher'].includes(a.lv) || !secsOf(s.acc).includes(a.sec)) throw new E('not_found', 404);
+    toggle(a); return {};
+  },
+  'POST sup/decide': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']), t = acc(b.id);
+    if (!t || t.ed !== ed || t.lv !== 'teacher' || !secsOf(s.acc).includes(t.sec) || t.status !== 'pending') throw new E('not_found', 404);
+    run('UPDATE accounts SET status=?, data=? WHERE id=?', b.ok ? 'ok' : 'no', JSON.stringify({ ...t.data, by: s.acc.id, okDate: today() }), t.id);
+    return { no: t.no };
   },
 
   // اللجنة
@@ -288,7 +340,7 @@ const routes = {
 function mediaAllowed(s, m) {
   if (s.lv === 'owner') return true;
   if (m.kind === 'sub' || m.kind === 'rev') { const x = one('SELECT tid, sid FROM subs WHERE id=?', m.ref); return !!x && (x.tid === s.id || x.sid === s.id); }
-  if (m.kind === 'app_img' || m.kind === 'app_voice') { const t = acc(m.ref); return s.lv === 'committee' && !!t && t.sec === s.acc.sec; }
+  if (m.kind === 'app_img' || m.kind === 'app_voice') { const t = acc(m.ref); return !!t && ((s.lv === 'committee' && t.sec === s.acc.sec) || (s.lv === 'supervisor' && secsOf(s.acc).includes(t.sec))); }
   return false;
 }
 
