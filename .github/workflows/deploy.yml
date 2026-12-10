@@ -1,0 +1,50 @@
+name: نشر الخدمات على السيرفر
+# يعمل تلقائيًّا مع كل دفعة تغيّر server/، ويمكن تشغيله يدويًّا.
+# ينسخ server/ إلى /srv/mathani/app، ويكتب .env (اسم الموقع من رقم السيرفر عبر sslip.io، والرقم السري لصاحب المشروع من السر OWNER_PIN)،
+# ثم يبني الحاويات ويشغّلها، ويتحقق من أن الخدمة ترد عبر https.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['server/**', '.github/workflows/deploy.yml']
+
+concurrency: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: تجهيز المفتاح
+        env:
+          KEY: ${{ secrets.SERVER_SSH_KEY }}
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 20 "$IP" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "SITE_HOST=$(echo "$IP" | tr . -).sslip.io" >> "$GITHUB_ENV"
+      - name: نسخ الملفات
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          ssh -o BatchMode=yes root@"$IP" 'command -v rsync >/dev/null || apt-get install -y -qq rsync >/dev/null; mkdir -p /srv/mathani/app /srv/mathani/data/majalis && chown -R 1000:1000 /srv/mathani/data/majalis'
+          rsync -az --delete --exclude .env -e "ssh -o BatchMode=yes" server/ root@"$IP":/srv/mathani/app/
+      - name: الإعداد والتشغيل
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+          OWNER_PIN: ${{ secrets.OWNER_PIN }}
+        run: |
+          printf 'SITE_HOST=%s\nOWNER_PIN=%s\n' "$SITE_HOST" "$OWNER_PIN" | ssh -o BatchMode=yes root@"$IP" 'umask 077; cat > /srv/mathani/app/.env'
+          ssh -o BatchMode=yes root@"$IP" 'cd /srv/mathani/app && docker compose up -d --build --remove-orphans 2>&1 | tail -5 && docker compose ps'
+      - name: التحقق
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "https://$SITE_HOST/health"; then echo; echo "الخدمة تعمل على https://$SITE_HOST"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::الخدمة لا ترد"; exit 1
+      - name: سجل الخدمات عند الفشل
+        if: failure()
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: ssh -o BatchMode=yes root@"$IP" 'cd /srv/mathani/app && docker compose logs --tail 60'

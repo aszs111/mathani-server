@@ -1,0 +1,23 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      SITE_HOST: ${SITE_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [majalis]
+  majalis:
+    build: ./majalis
+    restart: unless-stopped
+    environment:
+      OWNER_PIN: ${OWNER_PIN:-}
+      ALLOW_ORIGINS: https://aszs111.github.io
+    volumes:
+      - /srv/mathani/data/majalis:/data
+volumes:
+  caddy_data:
+  caddy_config:

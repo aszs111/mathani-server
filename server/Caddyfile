@@ -1,0 +1,16 @@
+# الاسم من رقم السيرفر عبر sslip.io (لا نطاق خاص بعد). يُغيَّر هنا وحده إذا اشتُري نطاق.
+{$SITE_HOST} {
+	encode gzip
+	request_body {
+		max_size 20MB
+	}
+	handle /api/* {
+		reverse_proxy majalis:8080
+	}
+	handle /health {
+		reverse_proxy majalis:8080
+	}
+	handle {
+		respond "Mathani server" 200
+	}
+}
