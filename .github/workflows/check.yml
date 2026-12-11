@@ -27,3 +27,16 @@ jobs:
             echo "== مدة التشغيل"; uptime
             echo "== Docker"; (docker --version 2>/dev/null || echo "غير مثبت")
           '
+      - name: إحصاء المجالس (أعداد فقط، بلا أسماء ولا بيانات شخصية)
+        env:
+          IP: ${{ secrets.SERVER_IP }}
+        run: |
+          ssh -o BatchMode=yes -o ConnectTimeout=20 root@"$IP" 'cd /srv/mathani/app 2>/dev/null && docker compose exec -T majalis node --disable-warning=ExperimentalWarning -e "
+            const { DatabaseSync } = require(\"node:sqlite\"); const db = new DatabaseSync(\"/data/majalis.db\", { readOnly: true });
+            for (const ed of [\"rd\", \"idn\"]) {
+              const q = s => db.prepare(s).all(ed);
+              console.log(\"== \" + ed, JSON.stringify(q(\"SELECT lv, status, COUNT(*) n FROM accounts WHERE ed=? GROUP BY lv, status\")));
+              console.log(\"   subs:\", JSON.stringify(q(\"SELECT status, COUNT(*) n, SUM(voice IS NOT NULL) voice, SUM(note IS NOT NULL AND note != \x27\x27) note FROM subs WHERE ed=? GROUP BY status\")));
+              console.log(\"   media:\", JSON.stringify(q(\"SELECT kind, mime, COUNT(*) n, SUM(size) bytes FROM media WHERE ed=? GROUP BY kind, mime\")));
+              console.log(\"   last subs:\", JSON.stringify(q(\"SELECT date, status, voice IS NOT NULL hasVoice, length(note) noteLen FROM subs WHERE ed=? ORDER BY rowid DESC LIMIT 6\")));
+            }" ; docker compose logs --since 24h majalis 2>&1 | grep -iE "error|exception" | tail -10 || true'
