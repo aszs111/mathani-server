@@ -199,6 +199,17 @@ const routes = {
   },
   'POST logout': (ed, b, req, url) => { try { const s = auth(req, ed, url); run('DELETE FROM sessions WHERE token=?', (req.headers.authorization || '').slice(7)); } catch {} return {}; },
   'GET me': (ed, b, req, url) => me(auth(req, ed, url)),
+  // تغيير الرقم السري بنفسه (طلب صاحب التطبيق، ١١ ديسمبر ٢٠٢٦): لكل الحسابات ما عدا صاحب المشروع (رقمه في السر OWNER_PIN).
+  // يُشترط الرقم الحالي، ويُخرَج الحساب من أجهزته الأخرى، وتبقى الجلسة الحالية.
+  'POST mypin': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor', 'committee', 'teacher', 'student']);
+    const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress; guard(ip);
+    if (!pinOk(b.pin)) throw new E('bad_input');
+    if (!checkPin(b.old, s.acc.pinH)) { fail(ip); throw new E('bad_old'); }
+    run('UPDATE accounts SET pinH=? WHERE id=?', hashPin(b.pin), s.acc.id);
+    run('DELETE FROM sessions WHERE id=? AND token!=?', s.acc.id, s.token);
+    return {};
+  },
 
   // صاحب المشروع: إشراف نظري، يرى كل شيء، ولا صلاحية له إلا تعيين المشرف العام وإيقافه (قرار صاحب التطبيق)
   'GET owner': (ed, b, req, url) => {
