@@ -138,6 +138,26 @@ function toggle(a) {
   run('UPDATE accounts SET status=? WHERE id=?', a.status === 'off' ? 'ok' : 'off', a.id);
   if (a.status === 'ok') run('DELETE FROM sessions WHERE id=?', a.id);
 }
+// حذف حساب نهائيًّا مع ما يخصه: جلساته، ووسائطه (ملفاتها على القرص)، وللطالب: تسميعاته وطلبات انضمامه وتقييماته،
+// وللمقرئ: التسميعات المرسلة إليه وطلبات الانضمام إليه وتقييماته وتسجيل طلب اعتماده وصورة إجازته.
+// النسخة الاحتياطية اليومية (١٤ يومًا) تبقى للتدارك.
+function delAccount(a) {
+  const subIds = a.lv === 'student' ? all('SELECT id FROM subs WHERE sid=?', a.id).map(x => x.id)
+    : a.lv === 'teacher' ? all('SELECT id FROM subs WHERE tid=?', a.id).map(x => x.id) : [];
+  const refs = [a.id, ...subIds];
+  const media = refs.length ? all(`SELECT id FROM media WHERE ref IN (${refs.map(() => '?').join(',')})`, ...refs) : [];
+  db.exec('BEGIN');
+  try {
+    for (const m of media) run('DELETE FROM media WHERE id=?', m.id);
+    for (const id of subIds) run('DELETE FROM subs WHERE id=?', id);
+    if (a.lv === 'student') { run('DELETE FROM joins WHERE sid=?', a.id); run('DELETE FROM rates WHERE sid=?', a.id); }
+    if (a.lv === 'teacher') { run('DELETE FROM joins WHERE tid=?', a.id); run('DELETE FROM rates WHERE tid=?', a.id); }
+    run('DELETE FROM sessions WHERE id=?', a.id);
+    run('DELETE FROM accounts WHERE id=?', a.id);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  for (const m of media) fs.rmSync(path.join(DATA, 'media', m.id), { force: true });
+}
 function overview(ed, secs) {
   const cnt = (sql, ...a) => one(sql, ...a).n, stat = {};
   for (const sec of secs) stat[sec] = {
@@ -233,6 +253,12 @@ const routes = {
     const no = nextNo(ed, 'supervisor', 'all');
     run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('v'), ed, 'supervisor', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
     return { no };
+  },
+  // حذف أي حساب (طلب صاحب التطبيق، ١١ ديسمبر ٢٠٢٦): المشرف وعضو اللجنة والمقرئ والطالب، ومعه كل ما يخصه
+  'POST owner/delete': (ed, b, req, url) => {
+    auth(req, ed, url, ['owner']); const a = acc(b.id);
+    if (!a || a.ed !== ed) throw new E('not_found', 404);
+    delAccount(a); return {};
   },
   'POST owner/toggle': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']); const a = acc(b.id);
