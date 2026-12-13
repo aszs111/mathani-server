@@ -27,7 +27,13 @@ CREATE TABLE IF NOT EXISTS subs (id TEXT PRIMARY KEY, ed TEXT, tid TEXT, sid TEX
   status TEXT, audio TEXT, errs TEXT DEFAULT '[]', grade TEXT, note TEXT, voice TEXT);
 CREATE TABLE IF NOT EXISTS rates (ed TEXT, tid TEXT, sid TEXT, stars INTEGER, text TEXT, date TEXT);
 CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, ed TEXT, kind TEXT, ref TEXT, mime TEXT, size INTEGER);
-CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, ed TEXT, lv TEXT, id TEXT, exp INTEGER);`);
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, ed TEXT, lv TEXT, id TEXT, exp INTEGER);
+CREATE TABLE IF NOT EXISTS events (ed TEXT, at INTEGER, sec TEXT, kind TEXT, a TEXT, b TEXT, x TEXT);
+CREATE INDEX IF NOT EXISTS events_at ON events (ed, at);`);
+// من صحّح التسميع إن لم يكن المقرئ نفسه (المشرف العام)
+try { db.exec('ALTER TABLE subs ADD COLUMN rby TEXT'); } catch {}
+// جلسة يفتحها صاحب المشروع على صفحة أحد المشاركين: للعرض فقط (ro = 1)
+try { db.exec('ALTER TABLE sessions ADD COLUMN ro INTEGER DEFAULT 0'); } catch {}
 
 // ---------- أدوات ----------
 const now = () => Date.now();
@@ -50,6 +56,10 @@ const BASE = { teacher: { m: 1000, f: 2000 }, student: { m: 3000, f: 4000 }, com
 const nextNo = (ed, lv, sec) => lv === 'supervisor'
   ? Math.max(BASE.supervisor.all, one("SELECT MAX(no) n FROM accounts WHERE ed=? AND lv='supervisor'", ed)?.n || 0) + 1
   : Math.max(BASE[lv][sec], one('SELECT MAX(no) n FROM accounts WHERE ed=? AND lv=? AND sec=?', ed, lv, sec)?.n || 0) + 1;
+// سجل المستجدات: يراه صاحب المشروع والمشرف العام (طلب صاحب التطبيق، ١٣ ديسمبر ٢٠٢٦)
+const ev = (ed, sec, kind, a, b, x) => run('INSERT INTO events VALUES (?,?,?,?,?,?,?)', ed, now(), sec || 'all', kind, a || '', b || '', JSON.stringify(x || {}));
+const events = (ed, secs, n = 60) => all(`SELECT at,sec,kind,a,b,x FROM events WHERE ed=?${secs ? ` AND sec IN ('all',${secs.map(() => '?').join(',')})` : ''} ORDER BY at DESC LIMIT ${n}`, ed, ...(secs || []))
+  .map(e => ({ ...e, x: JSON.parse(e.x || '{}') }));
 const acc = id => { const a = one('SELECT * FROM accounts WHERE id=?', id); if (a) a.data = JSON.parse(a.data || '{}'); return a; };
 class E extends Error { constructor(code, st = 400) { super(code); this.code = code; this.st = st; } }
 
@@ -86,6 +96,7 @@ function backup() {
   const old = fs.readdirSync(path.join(DATA, 'backups')).filter(x => x.endsWith('.db')).sort().slice(0, -14);
   old.forEach(x => fs.rmSync(path.join(DATA, 'backups', x), { force: true }));
   run('DELETE FROM sessions WHERE exp < ?', now());
+  run('DELETE FROM events WHERE at < ?', now() - 180 * 864e5);
 }
 backup(); setInterval(backup, 6 * 3600e3);
 
@@ -103,14 +114,16 @@ function saveMedia(ed, kind, ref, m) {
 // ---------- الجلسات ----------
 function newSession(ed, lv, id) {
   const token = crypto.randomBytes(24).toString('base64url');
-  run('INSERT INTO sessions VALUES (?,?,?,?,?)', token, ed, lv, id, now() + (lv === 'owner' ? OWNER_HOURS * 3600e3 : SESSION_DAYS * 864e5));
+  run('INSERT INTO sessions (token,ed,lv,id,exp) VALUES (?,?,?,?,?)', token, ed, lv, id, now() + (lv === 'owner' ? OWNER_HOURS * 3600e3 : SESSION_DAYS * 864e5));
   return token;
 }
 function auth(req, ed, url, need) {
   const h = req.headers.authorization || '', t = h.startsWith('Bearer ') ? h.slice(7) : url.searchParams.get('t');
   const s = t && one('SELECT * FROM sessions WHERE token=? AND ed=? AND exp>?', t, ed, now());
   if (!s) throw new E('auth', 401);
-  if (s.lv !== 'owner') { const a = acc(s.id); if (!a || a.status !== 'ok') throw new E('auth', 401); s.acc = a; }
+  if (s.lv !== 'owner') { const a = acc(s.id); if (!a || (a.status !== 'ok' && !s.ro)) throw new E('auth', 401); s.acc = a; }
+  // صفحة يعرضها صاحب المشروع: لا يُغيَّر منها شيء
+  if (s.ro && req.method !== 'GET') throw new E('view_only', 403);
   if (need && !need.includes(s.lv)) throw new E('forbidden', 403);
   return s;
 }
@@ -133,8 +146,9 @@ const subOut = (x, withNames) => ({ ...x, errs: JSON.parse(x.errs || '[]'),
 const me = s => s.lv === 'owner' ? { lv: 'owner', name: 'صاحب المشروع' } : { lv: s.lv, id: s.acc.id, no: s.acc.no, sec: s.acc.sec, name: s.acc.name };
 
 const secsOf = a => a.sec === 'all' ? ['m', 'f'] : [a.sec];
-function toggle(a) {
+function toggle(a, by) {
   if (!['ok', 'off'].includes(a.status)) throw new E('not_found', 404);
+  ev(a.ed, a.sec, 'tog', by, a.name, { lv: a.lv, off: a.status === 'ok' });
   run('UPDATE accounts SET status=? WHERE id=?', a.status === 'off' ? 'ok' : 'off', a.id);
   if (a.status === 'ok') run('DELETE FROM sessions WHERE id=?', a.id);
 }
@@ -172,6 +186,39 @@ function overview(ed, secs) {
     teachers: all(`SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status IN ('ok','off') AND ${inSec} ORDER BY sec,no`, ed, ...secs).map(t => (t.data = JSON.parse(t.data), tPublic(t))) };
 }
 
+// قوائم مشتركة بين صاحب المشروع والمشرف العام
+const inSecs = (secs, col = 'sec') => `${col} IN (${secs.map(() => '?').join(',')})`;
+const studentsOf = (ed, secs) => all(`SELECT a.id,a.no,a.sec,a.name,a.status,a.created, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id) nsubs, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id AND x.status='done') ndone, (SELECT t.name FROM joins j JOIN accounts t ON t.id=j.tid WHERE j.sid=a.id AND j.status='ok' LIMIT 1) tname FROM accounts a WHERE a.ed=? AND a.lv='student' AND a.status!='no' AND ${inSecs(secs, 'a.sec')} ORDER BY a.sec, a.no`, ed, ...secs);
+const appsOf = (ed, secs) => all(`SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status='pending' AND ${inSecs(secs)} ORDER BY created DESC, no DESC`, ed, ...secs)
+  .map(t => { const d = JSON.parse(t.data); return { ...tPublic({ ...t, data: d }), img: d.img || null, voice: d.voice || null, date: t.created }; });
+// تسميع في نطاق المشرف (بقسم مقرئه)
+function subIn(ed, id, secs) {
+  const x = one('SELECT x.*, t.sec tsec FROM subs x JOIN accounts t ON t.id=x.tid WHERE x.id=? AND x.ed=?', id, ed);
+  if (!x || (secs && !secs.includes(x.tsec))) throw new E('not_found', 404); delete x.tsec; return x;
+}
+function studentSubs(ed, sid, secs) {
+  const st = acc(sid); if (!st || st.ed !== ed || st.lv !== 'student' || (secs && !secs.includes(st.sec))) throw new E('not_found', 404);
+  return { student: { id: st.id, no: st.no, sec: st.sec, name: st.name }, subs: all('SELECT * FROM subs WHERE sid=? ORDER BY date DESC, rowid DESC', st.id).map(x => subOut(x, true)) };
+}
+// قبول طلب الانضمام أو الاعتذار عنه: للمقرئ نفسه، وللمشرف العام عنه
+function decideJoin(ed, sid, tid, ok, by) {
+  const j = one("SELECT * FROM joins WHERE sid=? AND tid=? AND status='pending'", sid, tid); if (!j) throw new E('not_found', 404);
+  const st = acc(sid), t = acc(tid);
+  if (ok) { run("UPDATE joins SET status='ok' WHERE sid=? AND tid=?", sid, tid); if (st.status === 'pending') run("UPDATE accounts SET status='ok' WHERE id=?", st.id); }
+  else { run('DELETE FROM joins WHERE sid=? AND tid=?', sid, tid);
+    if (st.status === 'pending' && !one('SELECT 1 x FROM joins WHERE sid=?', st.id)) run("UPDATE accounts SET status='no' WHERE id=?", st.id); }
+  ev(ed, st.sec, 'join', by, st.name, { ok: !!ok, t: t.name });
+  return { no: st.no };
+}
+// التصحيح: للمقرئ، وللمشرف العام عنه
+function saveReview(ed, x, b, by, rby) {
+  const voice = saveMedia(ed, 'rev', x.id, b.voice) || x.voice;
+  const errs = (Array.isArray(b.errs) ? b.errs : []).filter(k => /^\d+:\d+:\d+$/.test(k)).slice(0, 2000);
+  run("UPDATE subs SET status='done', errs=?, grade=?, note=?, voice=?, rby=? WHERE id=?", JSON.stringify(errs), str(b.grade, 40), str(b.note, 2000), voice, rby || null, x.id);
+  const st = acc(x.sid); ev(ed, st?.sec, 'rev', by, st?.name, { s: x.s, a1: x.a1, a2: x.a2, grade: str(b.grade, 40) });
+  return {};
+}
+
 // ---------- المسارات ----------
 const routes = {
   // عام
@@ -191,6 +238,7 @@ const routes = {
     const id = uid('u'), no = nextNo(ed, 'student', sec);
     run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', id, ed, 'student', no, sec, name, hashPin(b.pin), 'pending', JSON.stringify({ note: str(b.note, 300) }), today());
     run('INSERT INTO joins VALUES (?,?,?,?,?)', ed, id, t.id, 'pending', today());
+    ev(ed, sec, 'reg', name, t.name);
     return { no };
   },
   'POST apply': (ed, b) => {
@@ -201,6 +249,7 @@ const routes = {
     run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', id, ed, 'teacher', no, sec, name, hashPin(b.pin), 'pending',
       JSON.stringify({ riwaya: str(b.riwaya, 80), ijaza, sanad: str(b.sanad, 2000) || '—', times: str(b.times, 200) || '—',
         levels: (Array.isArray(b.levels) ? b.levels : []).map(x => str(x, 60)).slice(0, 6), seats: Math.min(500, Math.max(1, +latin(b.seats) || 10)), img, voice }), today());
+    ev(ed, sec, 'apply', name);
     return { no };
   },
   'POST login': (ed, b, req) => {
@@ -217,7 +266,7 @@ const routes = {
     if (a.status !== 'ok') throw new E('off');
     return { token: newSession(ed, a.lv, a.id), me: { lv: a.lv, id: a.id, no: a.no, sec: a.sec, name: a.name } };
   },
-  'POST logout': (ed, b, req, url) => { try { const s = auth(req, ed, url); run('DELETE FROM sessions WHERE token=?', (req.headers.authorization || '').slice(7)); } catch {} return {}; },
+  'POST logout': (ed, b, req) => { const h = req.headers.authorization || ''; if (h.startsWith('Bearer ')) run('DELETE FROM sessions WHERE token=? AND ed=?', h.slice(7), ed); return {}; },
   'GET me': (ed, b, req, url) => me(auth(req, ed, url)),
   // تغيير الرقم السري بنفسه (طلب صاحب التطبيق، ١١ ديسمبر ٢٠٢٦): لكل الحسابات ما عدا صاحب المشروع (رقمه في السر OWNER_PIN).
   // يُشترط الرقم الحالي، ويُخرَج الحساب من أجهزته الأخرى، وتبقى الجلسة الحالية.
@@ -234,45 +283,57 @@ const routes = {
   // صاحب المشروع: إشراف نظري، يرى كل شيء، ولا صلاحية له إلا تعيين المشرف العام وإيقافه (قرار صاحب التطبيق)
   'GET owner': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']);
-    return { ...overview(ed, ['m', 'f']),
+    return { ...overview(ed, ['m', 'f']), events: events(ed), apps: appsOf(ed, ['m', 'f']),
       supervisors: all("SELECT id,no,sec,name,status,created FROM accounts WHERE ed=? AND lv='supervisor' ORDER BY no", ed),
-      students: all("SELECT a.id,a.no,a.sec,a.name,a.status,a.created, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id) nsubs, (SELECT COUNT(*) FROM subs x WHERE x.sid=a.id AND x.status='done') ndone, (SELECT t.name FROM joins j JOIN accounts t ON t.id=j.tid WHERE j.sid=a.id AND j.status='ok' LIMIT 1) tname FROM accounts a WHERE a.ed=? AND a.lv='student' AND a.status!='no' ORDER BY a.sec, a.no", ed) };
+      students: studentsOf(ed, ['m', 'f']) };
   },
-  'GET owner/subs': (ed, b, req, url) => {
-    auth(req, ed, url, ['owner']);
-    const st = acc(url.searchParams.get('sid')); if (!st || st.ed !== ed || st.lv !== 'student') throw new E('not_found', 404);
-    return { student: { id: st.id, no: st.no, sec: st.sec, name: st.name }, subs: all('SELECT * FROM subs WHERE sid=? ORDER BY date DESC, rowid DESC', st.id).map(x => subOut(x, true)) };
-  },
-  'GET owner/sub': (ed, b, req, url) => {
-    auth(req, ed, url, ['owner']); const x = one('SELECT * FROM subs WHERE id=? AND ed=?', url.searchParams.get('id'), ed);
-    if (!x) throw new E('not_found', 404); return subOut(x, true);
-  },
+  'GET owner/subs': (ed, b, req, url) => { auth(req, ed, url, ['owner']); return studentSubs(ed, url.searchParams.get('sid')); },
+  'GET owner/sub': (ed, b, req, url) => { auth(req, ed, url, ['owner']); return subOut(subIn(ed, url.searchParams.get('id')), true); },
   'POST owner/supervisor': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']);
     const sec = ['m', 'f'].includes(b.sec) ? b.sec : 'all', name = str(b.name, 80); if (!name || !pinOk(b.pin)) throw new E('bad_input');
     const no = nextNo(ed, 'supervisor', 'all');
     run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('v'), ed, 'supervisor', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
+    ev(ed, sec, 'sv', '', name);
     return { no };
   },
   // حذف أي حساب (طلب صاحب التطبيق، ١١ ديسمبر ٢٠٢٦): المشرف وعضو اللجنة والمقرئ والطالب، ومعه كل ما يخصه
   'POST owner/delete': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']); const a = acc(b.id);
     if (!a || a.ed !== ed) throw new E('not_found', 404);
-    delAccount(a); return {};
+    delAccount(a); ev(ed, a.sec, 'del', '', a.name, { lv: a.lv }); return {};
+  },
+  // الدخول إلى صفحة أي مشارك بلا رقمه السري، للعرض فقط (طلب صاحب التطبيق، ١٣ ديسمبر ٢٠٢٦)
+  'POST owner/as': (ed, b, req, url) => {
+    auth(req, ed, url, ['owner']); const a = acc(b.id);
+    if (!a || a.ed !== ed || !['supervisor', 'committee', 'teacher', 'student'].includes(a.lv)) throw new E('not_found', 404);
+    const token = crypto.randomBytes(24).toString('base64url');
+    run('INSERT INTO sessions (token,ed,lv,id,exp,ro) VALUES (?,?,?,?,?,1)', token, ed, a.lv, a.id, now() + OWNER_HOURS * 3600e3);
+    return { token, me: { lv: a.lv, id: a.id, no: a.no, sec: a.sec, name: a.name } };
   },
   'POST owner/toggle': (ed, b, req, url) => {
     auth(req, ed, url, ['owner']); const a = acc(b.id);
     if (!a || a.ed !== ed || a.lv !== 'supervisor') throw new E('not_found', 404);
-    toggle(a); return {};
+    toggle(a, ''); return {};
   },
 
-  // المشرف العام: الصلاحيات كاملة في قسمه (all = القسمان)
+  // المشرف العام: الصلاحيات كاملة في قسمه (all = القسمان)، ومنها كل صلاحيات المقرئ واللجنة (طلب صاحب التطبيق، ١٣ ديسمبر ٢٠٢٦)
   'GET sup': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['supervisor']), secs = secsOf(s.acc);
-    const inSec = `sec IN (${secs.map(() => '?').join(',')})`;
-    return { ...overview(ed, secs),
-      apps: all(`SELECT * FROM accounts WHERE ed=? AND lv='teacher' AND status='pending' AND ${inSec} ORDER BY created DESC, no DESC`, ed, ...secs)
-        .map(t => { const d = JSON.parse(t.data); return { ...tPublic({ ...t, data: d }), img: d.img || null, voice: d.voice || null, date: t.created }; }) };
+    return { ...overview(ed, secs), apps: appsOf(ed, secs), events: events(ed, secs), students: studentsOf(ed, secs),
+      reqs: all(`SELECT a.id,a.no,a.sec,a.name,a.data,t.id tid,t.name tname FROM joins j JOIN accounts a ON a.id=j.sid JOIN accounts t ON t.id=j.tid WHERE j.ed=? AND j.status='pending' AND a.status IN ('ok','pending') AND ${inSecs(secs, 't.sec')} ORDER BY j.date DESC`, ed, ...secs)
+        .map(r => ({ id: r.id, no: r.no, sec: r.sec, name: r.name, tid: r.tid, tname: r.tname, note: JSON.parse(r.data).note || '' })),
+      pend: all(`SELECT x.* FROM subs x JOIN accounts t ON t.id=x.tid WHERE x.ed=? AND x.status='new' AND ${inSecs(secs, 't.sec')} ORDER BY x.date DESC, x.rowid DESC`, ed, ...secs).map(x => subOut(x, true)) };
+  },
+  'GET sup/subs': (ed, b, req, url) => { const s = auth(req, ed, url, ['supervisor']); return studentSubs(ed, url.searchParams.get('sid'), secsOf(s.acc)); },
+  'GET sup/sub': (ed, b, req, url) => { const s = auth(req, ed, url, ['supervisor']); return subOut(subIn(ed, url.searchParams.get('id'), secsOf(s.acc)), true); },
+  'POST sup/tjoin': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']), t = acc(b.tid);
+    if (!t || t.ed !== ed || t.lv !== 'teacher' || !secsOf(s.acc).includes(t.sec)) throw new E('not_found', 404);
+    return decideJoin(ed, b.sid, t.id, b.ok, s.acc.name);
+  },
+  'POST sup/review': (ed, b, req, url) => {
+    const s = auth(req, ed, url, ['supervisor']); return saveReview(ed, subIn(ed, b.id, secsOf(s.acc)), b, s.acc.name, s.acc.name);
   },
   'POST sup/committee': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['supervisor']);
@@ -280,17 +341,19 @@ const routes = {
     if (!secsOf(s.acc).includes(sec)) throw new E('forbidden', 403);
     const no = nextNo(ed, 'committee', sec);
     run('INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?)', uid('c'), ed, 'committee', no, sec, name, hashPin(b.pin), 'ok', '{}', today());
+    ev(ed, sec, 'cm', s.acc.name, name);
     return { no };
   },
   'POST sup/toggle': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['supervisor']), a = acc(b.id);
     if (!a || a.ed !== ed || !['committee', 'teacher'].includes(a.lv) || !secsOf(s.acc).includes(a.sec)) throw new E('not_found', 404);
-    toggle(a); return {};
+    toggle(a, s.acc.name); return {};
   },
   'POST sup/decide': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['supervisor']), t = acc(b.id);
     if (!t || t.ed !== ed || t.lv !== 'teacher' || !secsOf(s.acc).includes(t.sec) || t.status !== 'pending') throw new E('not_found', 404);
     run('UPDATE accounts SET status=?, data=? WHERE id=?', b.ok ? 'ok' : 'no', JSON.stringify({ ...t.data, by: s.acc.id, okDate: today() }), t.id);
+    ev(ed, t.sec, 'dec', s.acc.name, t.name, { ok: !!b.ok });
     return { no: t.no };
   },
 
@@ -305,6 +368,7 @@ const routes = {
     if (!t || t.ed !== ed || t.lv !== 'teacher' || t.sec !== s.acc.sec || t.status !== 'pending') throw new E('not_found', 404);
     const d = { ...t.data, by: s.acc.id, okDate: today() };
     run('UPDATE accounts SET status=?, data=? WHERE id=?', b.ok ? 'ok' : 'no', JSON.stringify(d), t.id);
+    ev(ed, t.sec, 'dec', s.acc.name, t.name, { ok: !!b.ok });
     return { no: t.no };
   },
 
@@ -318,15 +382,7 @@ const routes = {
     const t = acc(tid);
     return { reqs, subs, students, me: tPublic(t) };
   },
-  'POST tjoin': (ed, b, req, url) => {
-    const s = auth(req, ed, url, ['teacher']), j = one("SELECT * FROM joins WHERE sid=? AND tid=? AND status='pending'", b.sid, s.acc.id);
-    if (!j) throw new E('not_found', 404);
-    const st = acc(b.sid);
-    if (b.ok) { run("UPDATE joins SET status='ok' WHERE sid=? AND tid=?", b.sid, s.acc.id); if (st.status === 'pending') run("UPDATE accounts SET status='ok' WHERE id=?", st.id); }
-    else { run('DELETE FROM joins WHERE sid=? AND tid=?', b.sid, s.acc.id);
-      if (st.status === 'pending' && !one('SELECT 1 x FROM joins WHERE sid=?', st.id)) run("UPDATE accounts SET status='no' WHERE id=?", st.id); }
-    return { no: st.no };
-  },
+  'POST tjoin': (ed, b, req, url) => { const s = auth(req, ed, url, ['teacher']); return decideJoin(ed, b.sid, s.acc.id, b.ok, s.acc.name); },
   'GET tsub': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['teacher']), x = one('SELECT * FROM subs WHERE id=? AND tid=?', url.searchParams.get('id'), s.acc.id);
     if (!x) throw new E('not_found', 404); return subOut(x, true);
@@ -334,10 +390,7 @@ const routes = {
   'POST treview': (ed, b, req, url) => {
     const s = auth(req, ed, url, ['teacher']), x = one('SELECT * FROM subs WHERE id=? AND tid=?', b.id, s.acc.id);
     if (!x) throw new E('not_found', 404);
-    const voice = saveMedia(ed, 'rev', x.id, b.voice) || x.voice;
-    const errs = (Array.isArray(b.errs) ? b.errs : []).filter(k => /^\d+:\d+:\d+$/.test(k)).slice(0, 2000);
-    run("UPDATE subs SET status='done', errs=?, grade=?, note=?, voice=? WHERE id=?", JSON.stringify(errs), str(b.grade, 40), str(b.note, 2000), voice, x.id);
-    return {};
+    return saveReview(ed, x, b, s.acc.name, null);
   },
 
   // الطالب
@@ -358,6 +411,7 @@ const routes = {
     if (!(S >= 1 && S <= 114 && a1 >= 1 && a2 >= a1 && a2 - a1 < 300)) throw new E('bad_input');
     const id = uid('s'), audio = saveMedia(ed, 'sub', id, b.audio); if (!audio) throw new E('bad_media');
     run('INSERT INTO subs (id,ed,tid,sid,s,a1,a2,date,status,audio) VALUES (?,?,?,?,?,?,?,?,?,?)', id, ed, b.tid, s.acc.id, S, a1, a2, today(), 'new', audio);
+    ev(ed, s.acc.sec, 'sub', s.acc.name, acc(b.tid)?.name, { s: S, a1, a2 });
     return { id };
   },
   'GET ssub': (ed, b, req, url) => {
@@ -369,14 +423,18 @@ const routes = {
     if (!one("SELECT 1 x FROM joins WHERE sid=? AND tid=? AND status='ok'", s.acc.id, b.tid)) throw new E('forbidden', 403);
     if (!(stars >= 1 && stars <= 5)) throw new E('bad_input');
     if (one('SELECT 1 x FROM rates WHERE tid=? AND sid=?', b.tid, s.acc.id)) throw new E('done');
-    run('INSERT INTO rates VALUES (?,?,?,?,?,?)', ed, b.tid, s.acc.id, stars, str(b.text, 600) || '—', today()); return {};
+    run('INSERT INTO rates VALUES (?,?,?,?,?,?)', ed, b.tid, s.acc.id, stars, str(b.text, 600) || '—', today());
+    ev(ed, s.acc.sec, 'rate', s.acc.name, acc(b.tid)?.name, { stars }); return {};
   },
 };
 
 // الوسائط: لا تُعطى إلا لصاحبها ومن يحق له
 function mediaAllowed(s, m) {
   if (s.lv === 'owner') return true;
-  if (m.kind === 'sub' || m.kind === 'rev') { const x = one('SELECT tid, sid FROM subs WHERE id=?', m.ref); return !!x && (x.tid === s.id || x.sid === s.id); }
+  if (m.kind === 'sub' || m.kind === 'rev') {
+    const x = one('SELECT x.tid, x.sid, t.sec FROM subs x JOIN accounts t ON t.id=x.tid WHERE x.id=?', m.ref);
+    return !!x && (x.tid === s.id || x.sid === s.id || (s.lv === 'supervisor' && secsOf(s.acc).includes(x.sec)));
+  }
   if (m.kind === 'app_img' || m.kind === 'app_voice') { const t = acc(m.ref); return !!t && ((s.lv === 'committee' && t.sec === s.acc.sec) || (s.lv === 'supervisor' && secsOf(s.acc).includes(t.sec))); }
   return false;
 }
